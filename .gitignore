@@ -15,3 +15,10 @@ backup*/
 *.zip
 *.ps1
 .DS_Store
+
+*.crt
+*.cer
+*.p12
+*.sqlite*
+*.db
+*.tmp
