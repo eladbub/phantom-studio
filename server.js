@@ -14,10 +14,31 @@ const app = express(),
   PORT = local.port || 8787,
   OUTPUT = local.phantomOutputId;
 const dir = path.join(__dirname, 'studio-data');
-fs.mkdirSync(dir, { recursive: true });
+fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 const keyFile = path.join(dir, 'control-key.txt');
-if (!fs.existsSync(keyFile)) fs.writeFileSync(keyFile, crypto.randomBytes(12).toString('hex'));
+if (!fs.existsSync(keyFile))
+  fs.writeFileSync(keyFile, crypto.randomBytes(12).toString('hex'), { mode: 0o600 });
+// Tighten permissions on installations created before the modes above were set (no-op on Windows).
+try {
+  fs.chmodSync(dir, 0o700);
+  fs.chmodSync(keyFile, 0o600);
+} catch (e) {
+  console.error('Permission hardening:', e.message);
+}
 const key = fs.readFileSync(keyFile, 'utf8').trim();
+const keyDigest = crypto.createHash('sha256').update(key).digest();
+// Host names this server answers to. Anything else is treated as a DNS rebinding attempt.
+const WILDCARD = ['0.0.0.0', '::', ''].includes(HOST);
+const bracket = (h) => (h.includes(':') ? `[${h}]` : h);
+const allowedHosts = new Set(
+  [
+    HOST,
+    ...(['127.0.0.1', '::1'].includes(HOST) ? ['localhost'] : []),
+    ...(Array.isArray(local.allowedHosts) ? local.allowedHosts : []),
+  ]
+    .filter((h) => typeof h === 'string' && h && !['0.0.0.0', '::'].includes(h))
+    .map((h) => `${bracket(h.toLowerCase())}:${PORT}`),
+);
 let transport = null,
   image = null,
   connected = false,
@@ -220,6 +241,23 @@ setInterval(() => {
   }
 }, 3600000).unref();
 app.disable('x-powered-by');
+app.use((req, res, next) => {
+  // DNS rebinding guard: a hostile page can point its own name at this server, but the
+  // browser then sends that name in the Host header.
+  const host = (req.get('host') || '').toLowerCase();
+  if (allowedHosts.size && !allowedHosts.has(host))
+    return res.status(421).type('text').send('Unknown host');
+  res.set({
+    'Content-Security-Policy':
+      "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Cross-Origin-Opener-Policy': 'same-origin',
+  });
+  next();
+});
 app.use(express.json({ limit: '32kb' }));
 app.use('/api', (req, res, next) => {
   res.set('Cache-Control', 'no-store');
@@ -275,11 +313,15 @@ app.get('/api/art/:id', (req, res) => {
   );
 });
 function auth(req, res, next) {
-  const token = req.get('x-studio-key') || '';
-  if (token.length !== key.length || !crypto.timingSafeEqual(Buffer.from(token), Buffer.from(key)))
+  // Compare fixed-length digests so any header value is handled in constant time without throwing.
+  const digest = crypto
+    .createHash('sha256')
+    .update(req.get('x-studio-key') || '')
+    .digest();
+  if (!crypto.timingSafeEqual(digest, keyDigest))
     return res.status(401).json({ error: 'Invalid control key' });
   const origin = req.get('origin');
-  if (origin && origin !== `http://${HOST}:${PORT}`)
+  if (origin && (!origin.startsWith('http://') || !allowedHosts.has(origin.slice(7).toLowerCase())))
     return res.status(403).json({ error: 'Unexpected origin' });
   next();
 }
@@ -377,8 +419,19 @@ app.post('/api/action', auth, async (req, res) => {
     busy = false;
   }
 });
-app.use(express.static(path.join(__dirname, 'public'), { etag: false }));
+app.use(express.static(path.join(__dirname, 'public'), { etag: false, dotfiles: 'deny' }));
+// Never return stack traces or internal paths to the client.
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) console.error('Request error:', err.message);
+  res.status(status).json({ error: status === 500 ? 'Internal error' : 'Bad request' });
+});
 app.listen(PORT, HOST, () => {
+  if (WILDCARD && !allowedHosts.size)
+    console.warn(
+      'WARNING: bound to all interfaces with no allowedHosts; Host header validation is disabled.',
+    );
   console.log('PHANTOM STUDIO V0.4 http://' + HOST + ':' + PORT);
   console.log('Control key (keep private): ' + key);
   console.log('Read-only dashboard; key required for changes. LAN only.');

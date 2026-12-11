@@ -1,6 +1,6 @@
 {
   "name": "phantom-studio",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "scripts": {
     "start": "node server.js",
@@ -14,5 +14,9 @@
     "node-roon-api-browse": "github:RoonLabs/node-roon-api-browse#98adcbaba3a30fd6ce109c1f04cd361536143222",
     "node-roon-api-image": "github:RoonLabs/node-roon-api-image#a5f0efaf2dfb5457e91abe326c3a40d865131d32",
     "node-roon-api-status": "github:RoonLabs/node-roon-api-status#504c918d6da267e03fbb4337befa71ca3d3c7526"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
   }
 }
