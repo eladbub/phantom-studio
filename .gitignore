@@ -1,0 +1,17 @@
+# Default-deny local data, credentials and installation backups
+node_modules/
+studio-data/
+config.local.json
+config.json
+*.local.json
+.env*
+*.pem
+*.key
+*.pfx
+*.log
+*.jsonl
+backup*/
+*.bak
+*.zip
+*.ps1
+.DS_Store
