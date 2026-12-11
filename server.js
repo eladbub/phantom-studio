@@ -2,6 +2,21 @@ const RoonApi=require('node-roon-api'), Transport=require('node-roon-api-transpo
 const express=require('express'), fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');
 const local=JSON.parse(fs.readFileSync(path.join(__dirname,'config.local.json'),'utf8').replace(/^\uFEFF/,''));
 const app=express(), BASE=local.devialetBase, HOST=local.host, PORT=local.port||8787, OUTPUT=local.phantomOutputId;
+// Explicit opt-in for a trusted private /24 behind the local HTTPS proxy.
+const originURL=local.publicOrigin?new URL(local.publicOrigin):null;
+const lanMode=local.trustedLan===true;
+const net=require('node:net');
+const privateIPv4=ip=>net.isIPv4(ip)&&(ip.startsWith('10.')||ip.startsWith('192.168.')||(/^172\.(1[6-9]|2[0-9]|3[01])\./).test(ip));
+if(lanMode&&!(HOST==='127.0.0.1'&&originURL?.protocol==='https:'&&privateIPv4(originURL.hostname)&&originURL.origin===local.publicOrigin))throw Error('Trusted LAN requires a loopback backend and private IPv4 HTTPS publicOrigin');
+function lanRequest(req){
+ const client=req.get('x-forwarded-for')||'';
+ const origin=req.get('origin');
+ return req.socket.remoteAddress==='127.0.0.1'&&req.get('host')===originURL.host&&
+  req.get('x-forwarded-proto')==='https'&&net.isIPv4(client)&&
+  client.split('.').slice(0,3).join('.')===originURL.hostname.split('.').slice(0,3).join('.')&&
+  (!origin||origin===local.publicOrigin)&&(req.method==='GET'||origin===local.publicOrigin)&&
+  (!req.get('sec-fetch-site')||req.get('sec-fetch-site')==='same-origin');
+}
 const dir=path.join(__dirname,'studio-data');fs.mkdirSync(dir,{recursive:true});
 const keyFile=path.join(dir,'control-key.txt');if(!fs.existsSync(keyFile))fs.writeFileSync(keyFile,crypto.randomBytes(12).toString('hex'));const key=fs.readFileSync(keyFile,'utf8').trim();
 let transport=null,image=null,connected=false,dev={},config={},configAt=null,zones=[],history=[],events=[],busy=false,lastSignature='';
@@ -25,11 +40,11 @@ poll();slowPoll();
 // Keep approximately one day of samples and last 500 events on disk.
 setInterval(()=>{try{for(const [file,rows] of [[historyFile,history],[eventFile,events]]){fs.writeFileSync(file+'.tmp',rows.map(x=>JSON.stringify(x)).join('\n')+'\n');fs.renameSync(file+'.tmp',file)}}catch(e){console.error('History compact:',e.message)}},3600000).unref();
 app.disable('x-powered-by');app.use(express.json({limit:'32kb'}));app.use('/api',(req,res,next)=>{res.set('Cache-Control','no-store');next()});
-app.get('/api/state',(req,res)=>res.json({roon:{connected,phantomAvailable:!!zone(),zone:zone(),zones},devialet:dev,config,configAt,busy}));
+app.get('/api/state',(req,res)=>res.json({roon:{connected,phantomAvailable:!!zone(),zone:zone(),zones},devialet:dev,config,configAt,busy,controlMode:lanMode?'trusted-lan':'key'}));
 app.get('/api/history',(req,res)=>{const hours=Math.min(24,Math.max(.25,Number(req.query.hours)||1));const rows=history.filter(x=>x.t>=Date.now()-hours*3600000);const step=Math.max(1,Math.ceil(rows.length/1600));res.json({rows:rows.filter((_,i)=>i%step===0||i===rows.length-1),events:events.filter(x=>x.t>=Date.now()-hours*3600000),sampleSeconds:5})});
 app.get('/api/export',(req,res)=>{const scope=['roon','devialet','both'].includes(req.query.scope)?req.query.scope:'both';const obj={schema:'phantom-studio-snapshot-v1',timestamp:new Date().toISOString(),note:'Read-only snapshot; not an importable native DSP preset.'};if(scope!=='roon')obj.devialet={configAt,config,live:dev};if(scope!=='devialet')obj.roon={connected,zone:zone(),zones};res.attachment('phantom-'+scope+'-'+new Date().toISOString().slice(0,10)+'.json').json(obj)});
 app.get('/api/art/:id',(req,res)=>{if(!image||!/^[a-zA-Z0-9_-]{1,128}$/.test(req.params.id))return res.sendStatus(404);const timer=setTimeout(()=>{if(!res.headersSent)res.sendStatus(504)},5000);image.get_image(req.params.id,{scale:'fit',width:640,height:640,format:'image/jpeg'},(err,type,buf)=>{clearTimeout(timer);if(res.headersSent)return;if(err||!Buffer.isBuffer(buf)||!['image/jpeg','image/png'].includes(type))return res.sendStatus(404);res.type(type).set('Cache-Control','private, max-age=3600').send(buf)})});
-function auth(req,res,next){const token=req.get('x-studio-key')||'';if(Buffer.byteLength(token)!==Buffer.byteLength(key)||!crypto.timingSafeEqual(Buffer.from(token),Buffer.from(key)))return res.status(401).json({error:'Invalid control key'});const origin=req.get('origin');if(origin&&![`http://${HOST}:${PORT}`,local.publicOrigin].includes(origin))return res.status(403).json({error:'Unexpected origin'});next()}
+function auth(req,res,next){const token=req.get('x-studio-key')||'';if(lanMode){if(token!=='trusted-lan'||!lanRequest(req))return res.status(403).json({error:'Trusted LAN origin or client rejected'});return next()}if(Buffer.byteLength(token)!==Buffer.byteLength(key)||!crypto.timingSafeEqual(Buffer.from(token),Buffer.from(key)))return res.status(401).json({error:'Invalid control key'});const origin=req.get('origin');if(origin&&![`http://${HOST}:${PORT}`,local.publicOrigin].includes(origin))return res.status(403).json({error:'Unexpected origin'});next()}
 function roonCall(method,...args){return new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('Roon timed out; outcome unknown')),6000);try{transport[method](...args,(error)=>{clearTimeout(timer);error?reject(Error(String(error))):resolve()})}catch(e){clearTimeout(timer);reject(e)}})}
 function target(){const z=zone();if(!transport||!z)throw Error('Phantom zone unavailable');if(z.outputs?.length!==1||z.outputs[0].output_id!==OUTPUT)throw Error('Grouped zone: ungroup manually before using this control');return z}
 async function restart(){const r=await fetch(BASE+'/systems/current/restart',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}',signal:AbortSignal.timeout(5000)});if(!r.ok)throw Error('Devialet HTTP '+r.status)}
@@ -56,5 +71,5 @@ app.post('/api/profiles',auth,(req,res)=>{try{const {op,id,name,profile}=req.bod
 // Only validated Roon queue settings can be restored; Devialet settings remain snapshots.
 app.post('/api/profiles/apply',auth,async(req,res)=>{if(busy)return res.status(409).json({error:'Another action is running'});busy=true;try{const p=profiles.find(x=>x.id===req.body?.id);if(!p||req.body?.confirm!==true)throw Error('Profile and confirmation required');const settings=validSettings(p.settings.roon);if(!Object.keys(settings).length)throw Error('No supported Roon settings in this profile');await roonCall('change_settings',target(),settings);event('profile','Roon settings requested');res.json({ok:true,message:'Roon settings requested; check readback. Devialet not changed.'})}catch(e){res.status(400).json({error:e.message})}finally{busy=false}});
 
-app.use(express.static(path.join(__dirname,'public'),{etag:false}));const ready=()=>{console.log('PHANTOM STUDIO V0.5 '+(local.tls?.cert&&local.tls?.key?'https':'http')+'://'+HOST+':'+PORT);console.log('Control key (keep private): '+key);console.log('Key required for changes. LAN only.');};
+app.use(express.static(path.join(__dirname,'public'),{etag:false}));const ready=()=>{console.log('PHANTOM STUDIO V0.5 '+(local.tls?.cert&&local.tls?.key?'https':'http')+'://'+HOST+':'+PORT);if(!lanMode)console.log('Control key (keep private): '+key);console.log(lanMode?'Trusted LAN: all clients in the configured /24 can control the app.':'Key required for changes. LAN only.');};
 if(local.tls?.cert&&local.tls?.key){require('node:https').createServer({cert:fs.readFileSync(local.tls.cert),key:fs.readFileSync(local.tls.key)},app).listen(PORT,HOST,ready)}else app.listen(PORT,HOST,ready);
